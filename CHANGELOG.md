@@ -2,6 +2,14 @@
 
 ## 0.1.1 — 2026-12-10
 
+### 补丁：`isCredentialDead` 漏定义导致「无法登录」
+
+0.1.1 的 `callback()` 在缓存命中刷新失败时调用了 `isCredentialDead()`，但仓库里从来没有定义它 ——
+只要刷新一失败（401、限流、网络抖动），catch 自己先抛 `ReferenceError`，被外层 catch 收成
+`{ type: "failed", error: "isCredentialDead is not defined" }`，用户看到的就是「无法登录」。
+本次补上定义：仅 `status === 401` 或错误里含 `REFRESH_TOKEN_REVOKED` / `invalid_grant` 才算凭据死亡、才清缓存；
+429 / 403 / 网络错误一律保留 token。新增 `tests/login-failure.test.mjs` 回归。
+
 ### 「登录未完成：sign-in gave nothing to finish it with」的真正原因
 
 宿主二进制里的判定是：`if (typeof a?.callback !== "function") return { ok: false, error: "${provider}'s sign-in gave nothing to finish it with" }`。

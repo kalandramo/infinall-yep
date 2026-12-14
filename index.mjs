@@ -74,6 +74,20 @@ function exchangeOnce(refreshToken) {
   return pending
 }
 
+/**
+ * 凭据是否真的死了 —— 只有这些情况才清缓存。
+ * 429 / 网络抖动 / CloudFront 403 都要保留 token，一次限流就丢账号是 0.1.1 之前的老毛病。
+ */
+function isCredentialDead(err) {
+  if (!err) return false
+  if (Number(err.status) === 401) return true
+  const text = [err.code, err.message, typeof err.body === "string" ? err.body : JSON.stringify(err.body ?? "")]
+    .filter(Boolean)
+    .join(" ")
+    .toUpperCase()
+  return text.includes("REFRESH_TOKEN_REVOKED") || text.includes("INVALID_GRANT")
+}
+
 /** 每个 refresh_token 一份心跳（避免 loader 每次调用都再起一个定时器）。 */
 const heartbeats = new Map()
 
@@ -639,6 +653,7 @@ export const _internal = {
   credentialOf,
   splitMessages,
   ensureAccess,
+  isCredentialDead,
   tokenCache,
   ICON,
 }
