@@ -240,77 +240,157 @@ export async function startRun({
 /**
  * 读 run 的事件流，产出 `{kind, value}`。
  * kind: text | model | context | credits | end | error
+ *
+ * 上游的 `/runs/<id>/events?after=N` 是**游标分页**，不是一次拉到底的长连接：
+ * 每次请求只返回 id > N 的那一批，推完就断开（典型第一批只有 context/model + `: ping`）。
+ * 正文、credits、run_end 都在后续批次里。所以必须拿返回里最大的 `id:` 当新的 after 继续请求，
+ * 直到 `[DONE]` / `run_end`。旧实现只请求一次就 when 空正文收尾 —— Claude 端看到 200 + 空回复。
  */
-export async function* readEvents({ access, runId, after = 0, fetchImpl = fetch, signal }) {
-  const url = `${APP_API}/chat/api/runs/${encodeURIComponent(runId)}/events?after=${after}`
-  await acquire()
-  const res = await fetchImpl(url, {
-    headers: browserHeaders({ authorization: `Bearer ${access}`, accept: "text/event-stream" }),
-    signal,
+export const RUN_EVENTS_DEFAULTS = {
+  pollMs: 1200, // 空批次（只有 ping）后的重取间隔
+  maxPolls: 150, // 总批次上限：约 3 分钟，防上游卡住时无限轮询
+  maxEmpty: 30, // 连续空批次上限
+}
+
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms)
+    if (signal) {
+      const onAbort = () => {
+        clearTimeout(t)
+        reject(signal.reason ?? new Error("aborted"))
+      }
+      if (signal.aborted) return onAbort()
+      signal.addEventListener("abort", onAbort, { once: true })
+    }
   })
-  if (res.status === 404) {
-    const err = new Error("这个回复已经不存在了（upstream 404）")
-    err.status = 404
-    throw err
-  }
-  if (!res.ok || !res.body) {
-    const err = new Error(`读事件流失败（HTTP ${res.status}）`)
-    err.status = res.status
-    throw err
+
+/** run_end 的 status：只有这些算成功，其余（error/cancelled/timeout）都要上报成 error。 */
+const OK_RUN_STATUS = new Set(["completed", "success", "done", "ok", ""])
+
+export async function* readEvents({
+  access,
+  runId,
+  after = 0,
+  fetchImpl = fetch,
+  signal,
+  pollMs = RUN_EVENTS_DEFAULTS.pollMs,
+  maxPolls = RUN_EVENTS_DEFAULTS.maxPolls,
+  maxEmpty = RUN_EVENTS_DEFAULTS.maxEmpty,
+} = {}) {
+  let cursor = Number.isFinite(after) ? after : 0
+  let polls = 0
+  let emptyStreak = 0
+
+  while (polls < maxPolls) {
+    if (signal?.aborted) throw signal.reason ?? new Error("aborted")
+    polls += 1
+    const url = `${APP_API}/chat/api/runs/${encodeURIComponent(runId)}/events?after=${cursor}`
+    await acquire()
+    const res = await fetchImpl(url, {
+      headers: browserHeaders({ authorization: `Bearer ${access}`, accept: "text/event-stream" }),
+      signal,
+    })
+    if (res.status === 404) {
+      const err = new Error("这个回复已经不存在了（upstream 404）")
+      err.status = 404
+      throw err
+    }
+    if (!res.ok || !res.body) {
+      const err = new Error(`读事件流失败（HTTP ${res.status}）`)
+      err.status = res.status
+      throw err
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ""
+    let batchCursor = cursor
+    let batchHadData = false
+    let batchDone = false
+    let batchEnded = false
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        let nl
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          // id: N 是下一批的游标，必须记住；: ping 注释行忽略
+          if (/^id:\s*\d+$/.test(line)) {
+            batchCursor = Math.max(batchCursor, Number(line.slice(3).trim()))
+            continue
+          }
+          if (!line.startsWith("data:")) continue
+          batchHadData = true
+          const payload = line.slice(5).trim()
+          if (payload === "[DONE]") {
+            batchDone = true
+            break
+          }
+          if (!payload) continue
+          let obj
+          try {
+            obj = JSON.parse(payload)
+          } catch {
+            continue
+          }
+          if (typeof obj === "string") {
+            yield { kind: "text", value: obj }
+            continue
+          }
+          if (!obj || typeof obj !== "object") continue
+          switch (obj.type) {
+            case "model":
+              yield { kind: "model", value: String(obj.model ?? "") }
+              break
+            case "context":
+              yield { kind: "context", value: obj }
+              break
+            case "credits":
+              yield { kind: "credits", value: Number(obj.used) || 0 }
+              break
+            case "run_end": {
+              batchEnded = true
+              const status = String(obj.status ?? "")
+              if (OK_RUN_STATUS.has(status.toLowerCase())) yield { kind: "end", value: status }
+              else yield { kind: "error", value: { ...obj, message: obj.message || `上游 run 结束但状态是 ${status || "(空)"}` } }
+              break
+            }
+            case "error":
+              batchEnded = true
+              yield { kind: "error", value: obj }
+              break
+            default:
+              break
+          }
+        }
+        if (batchDone || batchEnded) break
+      }
+    } finally {
+      try {
+        await reader.cancel()
+      } catch {}
+    }
+
+    if (batchDone || batchEnded) return
+
+    // 推进游标：有 id 就用 id；没有 id 但有数据时 cursor 不变会重复 —— 强制 +1 防死循环
+    cursor = batchCursor > cursor ? batchCursor : batchHadData ? cursor + 1 : cursor
+    emptyStreak = batchHadData ? 0 : emptyStreak + 1
+    if (emptyStreak > maxEmpty) {
+      const err = new Error(`读事件流：连续 ${emptyStreak} 批没有新事件，上游可能卡住`)
+      err.status = 504
+      throw err
+    }
+    await sleep(pollMs, signal)
   }
 
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ""
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += decoder.decode(value, { stream: true })
-      let nl
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim()
-        buf = buf.slice(nl + 1)
-        if (!line.startsWith("data:")) continue
-        const payload = line.slice(5).trim()
-        if (!payload || payload === "[DONE]") return
-        let obj
-        try {
-          obj = JSON.parse(payload)
-        } catch {
-          continue
-        }
-        if (typeof obj === "string") {
-          yield { kind: "text", value: obj }
-          continue
-        }
-        if (!obj || typeof obj !== "object") continue
-        switch (obj.type) {
-          case "model":
-            yield { kind: "model", value: String(obj.model ?? "") }
-            break
-          case "context":
-            yield { kind: "context", value: obj }
-            break
-          case "credits":
-            yield { kind: "credits", value: Number(obj.used) || 0 }
-            break
-          case "run_end":
-            yield { kind: "end", value: String(obj.status ?? "") }
-            return
-          case "error":
-            yield { kind: "error", value: obj }
-            return
-          default:
-            break
-        }
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel()
-    } catch {}
-  }
+  const err = new Error(`读事件流：轮询 ${maxPolls} 批仍未结束`)
+  err.status = 504
+  throw err
 }
 
 /**

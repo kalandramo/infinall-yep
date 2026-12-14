@@ -1,6 +1,24 @@
 ﻿# 更新记录
 
-## 0.1.1 — 2026-12-10
+## 0.1.2 — 2026-12-14
+
+### 补丁：对话读不到响应（200 空正文）——事件流是游标分页，旧实现只读第一批
+
+现象：Claude 里每次对话 magpie 都回 200，但正文为空、`completion_tokens: 0`、`finish_reason: stop`；
+`~/.config/magpie/usage.jsonl` 里全是 `out=0`。
+
+根因：上游 `GET /runs/<id>/events?after=N` 是**游标分页**，每次只返回 `id > N` 的那一批就断开 ——
+典型第一批只有 `context` / `model` + `: ping`（实测 342 字节），正文、`credits`、`run_end` 都在
+`after=2` 之后。`readEvents()` 旧实现只请求一次，读完第一批就 return，正文全丢。
+另外上游的 `{"type":"error","message":"All AI models are busy"}` 后面跟的 `run_end status:error`
+也被当成正常 `end` 静默收尾 —— 用户看到的就是空回复，而不是明确的错误。
+
+修复：
+- `readEvents()` 改为游标轮询：解析 SSE 的 `id:` 推进 after，空批（只有 ping）按 1.2s 重取，
+  直到 `[DONE]` / `run_end`；有总批次（150）和连续空批（30）上限，支持 signal 中止。
+- `run_end` 非成功状态（error/cancelled/timeout）转成 `error` 事件上报，宿主可换号重试，
+  不再静默收成空回复。
+- 新增 `tests/run-events-cursor.test.mjs` 四条回归（分批游标、空批、错误态、中止）。
 
 ### 补丁：`isCredentialDead` 漏定义导致「无法登录」
 

@@ -1,6 +1,6 @@
 {
   "name": "magpie-infinall",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "magpie / OpenCode provider plugin for Infinall (app.infinall.ai) through a local infinall-bridge: one api key, seven frontier chat models, OpenAI-compatible upstream.",
   "type": "module",
   "main": "./index.mjs",
