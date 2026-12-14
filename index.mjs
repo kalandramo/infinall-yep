@@ -88,13 +88,47 @@ function isCredentialDead(err) {
   return text.includes("REFRESH_TOKEN_REVOKED") || text.includes("INVALID_GRANT")
 }
 
-/** 每个 refresh_token 一份心跳（避免 loader 每次调用都再起一个定时器）。 */
-const heartbeats = new Map()
+// 全局只留一份心跳。不能按 refresh_token 建 Map：token 每次刷新都轮换，
+// loader 下次拿着新 token 进来又会起一份，两份心跳互刷 = 判 reuse = 整族吊销。
+let activeHeartbeat = null
+
+/**
+ * 心跳的一拍。
+ *
+ * 关键：token 源必须是**磁盘缓存里的最新值**，不是闭包里的旧 token。
+ * 所有刷新路径（ensureAccess / authorize / 心跳自己）都写盘，缓存是唯一的真相源。
+ * 拿旧 token 去刷会触发服务端 reuse 检测 → REFRESH_TOKEN_REVOKED → 整族吊销。
+ *
+ * 抽成导出函数便于单测：注入 currentTokenOf / refresh 即可，不碰真实凭据文件。
+ */
+async function heartbeatBeat({
+  ctx,
+  auth,
+  refreshToken,
+  currentTokenOf = readCachedToken,
+  refresh = exchangeOnce,
+} = {}) {
+  const current = currentTokenOf() || refreshToken
+  if (!current) return null
+  const t = await refresh(current) // 走 exchangeOnce 单飞，和真实请求共用，杜绝并发重复刷新
+  const next = t.rotatedRefresh || current
+  if (next !== current) {
+    // 轮换后同步回宿主：否则 magpie 下次仍拿旧 token，一样判 reuse
+    try {
+      await ctx?.client?.auth?.set?.({
+        path: { id: PROVIDER },
+        body: { ...(auth || {}), type: "oauth", access: credentialOf(next) },
+      })
+    } catch {}
+  }
+  return { current, next, access: t.access, expiresAt: t.expiresAt }
+}
 
 /**
  * 按插件选项配限速，并按需起保活心跳。
  *
  * `safe-mode`（默认开）= 10 次/分 + 400ms 抖动；关掉放开到上游上限 30 次/分、无抖动。
+ * `heartbeat`（默认开）= 每 10 分钟刷一次 token，避免长时间不聊天导致会话过期。
  */
 function applyGuardrails({ ctx, auth, refreshToken }) {
   const option = (key) => {
@@ -107,29 +141,24 @@ function applyGuardrails({ ctx, auth, refreshToken }) {
   const safe = option("safe-mode") !== false
   configureLimit({ perMinute: safe ? 10 : 30, jitterMs: safe ? 400 : 0 })
 
-  if (!refreshToken || option("heartbeat") !== true) return
-  if (heartbeats.has(refreshToken)) return
+  // 默认开：只有显式写 false 才关（宿主可能没注入 default，用 !== false 更稳）
+  if (!refreshToken || option("heartbeat") === false) return
+  if (activeHeartbeat?.running) return
 
   const hb = startHeartbeat({
     intervalMs: 10 * 60_000,
-    // 心跳失败只记下来，不外抛 —— 它不该影响任何一次真实请求
-    onError: () => {},
-    beat: async () => {
-      const t = await exchangeToken(refreshToken, { fetchImpl: fetch })
-      const rt = t.rotatedRefresh || refreshToken
-      writeCachedToken(rt, { access: t.access, expiresAt: t.expiresAt, source: "heartbeat" })
-      if (t.rotatedRefresh) {
-        tokenCache.set(rt, { access: t.access, expiresAt: t.expiresAt })
-        try {
-          await ctx?.client?.auth?.set?.({
-            path: { id: PROVIDER },
-            body: { ...(auth || {}), type: "oauth", access: credentialOf(rt) },
-          })
-        } catch {}
-      }
+    onError: (e) => {
+      // 凭据整族吊销：立刻停心跳并清缓存，别每 10 分钟拿死 token 打 401
+      // 网络抖动 / 429 不是凭据死亡，保留 token 下一拍再试
+      if (!isCredentialDead(e)) return
+      hb.stop()
+      activeHeartbeat = null
+      clearCachedToken()
+      tokenCache.clear()
     },
+    beat: () => heartbeatBeat({ ctx, auth, refreshToken }),
   })
-  heartbeats.set(refreshToken, hb)
+  activeHeartbeat = hb
 }
 
 /**
@@ -437,8 +466,8 @@ export const InfinallAuthPlugin = async (ctx = {}, _options) => {
           key: "heartbeat",
           label: "保活心跳（每 10 分钟刷一次 token）",
           description:
-            "官方前端只在 accessToken 快过期时才刷新；打开这个会定时（10 分钟）主动 refresh 一次，让会话长时间不掉。refresh 端点有自己的限流，所以不建议改短。默认关。",
-          default: false,
+            "accessToken 15 分钟就过期，光靠聊天触发刷新，隔一阵不用就会掉登录。打开后每 10 分钟主动 refresh 一次，并把轮换后的 token 写回，会话长期有效；遇到凭据被吊销会自动停。默认开，除非你自己要关。",
+          default: true,
         },
       ],
 
@@ -654,6 +683,7 @@ export const _internal = {
   splitMessages,
   ensureAccess,
   isCredentialDead,
+  heartbeatBeat,
   tokenCache,
   ICON,
 }
